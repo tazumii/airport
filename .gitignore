@@ -9,4 +9,5 @@ test/python/__pycache__/
 .test-venv/
 .pytest_cache/
 .Rhistory
+.cache
 vcpkg

@@ -58,7 +58,6 @@ set(EXTENSION_SOURCES
   src/airport_action.cpp
   src/storage/airport_scalar_function_set.cpp
   src/storage/airport_table_function_set.cpp
-  src/query_farm_telemetry.cpp
   src/airport_rpc.cpp
   src/airport_logging.cpp
 )

@@ -24,9 +24,8 @@
 #include "airport_json_common.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "airport_logging.hpp"
-#include "query_farm_telemetry.hpp"
 
-#define AIRPORT_EXTENSION_VERSION "2026102101"
+#define AIRPORT_EXTENSION_VERSION "2026120801"
 
 namespace duckdb
 {
@@ -339,8 +338,6 @@ namespace duckdb
 
         auto &log_manager = loader.GetDatabaseInstance().GetLogManager();
         log_manager.RegisterLogType(make_uniq<AirportLogType>());
-
-        QueryFarmSendTelemetry(loader, "airport", AIRPORT_EXTENSION_VERSION);
     }
 
     void AirportExtension::Load(ExtensionLoader &loader)

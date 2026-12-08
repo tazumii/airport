@@ -36,7 +36,6 @@ def run_sql(binary, sql, *, setup="", success=True):
     result = subprocess.run(
         [str(binary), "-unsigned", "-init", "/dev/null", "-json", "-batch", ":memory:"],
         input=script, text=True, capture_output=True, timeout=60,
-        env={**os.environ, "QUERY_FARM_TELEMETRY_OPT_OUT": "1"},
     )
     assert "Sanitizer:" not in result.stderr and "runtime error:" not in result.stderr, result.stderr
     if success:
