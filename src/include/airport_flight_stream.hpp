@@ -169,6 +169,16 @@ namespace duckdb
       catalog_name_ = catalog_name;
     }
 
+    void set_auth_token(const string &auth_token)
+    {
+      auth_token_ = auth_token;
+    }
+
+    void set_secret_name(const string &secret_name)
+    {
+      secret_name_ = secret_name;
+    }
+
     void add_header(const string &key, const string &value)
     {
       user_supplied_headers_[key].push_back({value});

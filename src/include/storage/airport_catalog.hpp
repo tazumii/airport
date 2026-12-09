@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/enums/access_mode.hpp"
+#include "airport_secrets.hpp"
 #include "storage/airport_schema_set.hpp"
 
 namespace duckdb
@@ -11,8 +12,16 @@ namespace duckdb
 
   struct AirportAttachParameters
   {
-    AirportAttachParameters(const string &location, const string &auth_token, const string &secret_name, const string &criteria)
-        : location_(location), auth_token_(auth_token), secret_name_(secret_name), criteria_(criteria)
+    AirportAttachParameters(DatabaseInstance &db,
+                            const string &location,
+                            const string &explicit_auth_token,
+                            const string &secret_name,
+                            const string &criteria)
+        : db_(db),
+          location_(location),
+          explicit_auth_token_(explicit_auth_token),
+          secret_name_(secret_name),
+          criteria_(criteria)
     {
     }
 
@@ -21,9 +30,14 @@ namespace duckdb
       return location_;
     }
 
-    const string &auth_token() const
+    string auth_token(bool force_refresh = false) const
     {
-      return auth_token_;
+      return AirportAuthTokenForLocation(db_, location_, secret_name_, explicit_auth_token_, force_refresh);
+    }
+
+    const string &explicit_auth_token() const
+    {
+      return explicit_auth_token_;
     }
 
     const string &secret_name() const
@@ -37,11 +51,12 @@ namespace duckdb
     }
 
   private:
+    DatabaseInstance &db_;
     // The location of the flight server.
     string location_;
-    // The authorization token to use.
-    string auth_token_;
-    // The name of the secret to use
+    // Optional explicit authorization token passed directly on ATTACH.
+    string explicit_auth_token_;
+    // The name of the secret to use.
     string secret_name_;
     // The criteria to pass to the flight server when listing flights.
     string criteria_;

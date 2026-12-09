@@ -25,7 +25,7 @@
 #include "duckdb/main/extension_helper.hpp"
 #include "airport_logging.hpp"
 
-#define AIRPORT_EXTENSION_VERSION "2026120801"
+#define AIRPORT_EXTENSION_VERSION "2026120901"
 
 namespace duckdb
 {
@@ -46,9 +46,13 @@ namespace duckdb
         {
             auto lower_name = StringUtil::Lower(named_param.first);
 
-            if (lower_name == "auth_token")
+            if (lower_name == "auth_token" ||
+                lower_name == "username" ||
+                lower_name == "password" ||
+                lower_name == "token_file" ||
+                lower_name == "auth_env")
             {
-                result->secret_map["auth_token"] = named_param.second.ToString();
+                result->secret_map[Identifier(lower_name)] = named_param.second.ToString();
             }
             else
             {
@@ -57,7 +61,7 @@ namespace duckdb
         }
 
         //! Set redact keys
-        result->redact_keys = {"auth_token"};
+        result->redact_keys = {"auth_token", "password"};
 
         return result;
     }
@@ -173,14 +177,19 @@ namespace duckdb
             }
         }
 
-        auth_token = AirportAuthTokenForLocation(context, location, secret_name, auth_token);
-
         if (location.empty())
         {
             throw BinderException("No location provided for Airport ATTACH.");
         }
 
-        return make_uniq<AirportCatalog>(db, db_name, options.access_mode, AirportAttachParameters(location, auth_token, secret_name, ""));
+        // Validate secret existence / resolve initial auth token while preserving dynamic lookup on future RPCs.
+        (void)AirportAuthTokenForLocation(context, location, secret_name, auth_token);
+
+        return make_uniq<AirportCatalog>(
+            db,
+            db_name,
+            options.access_mode,
+            AirportAttachParameters(db.GetDatabase(), location, auth_token, secret_name, ""));
     }
 
     static unique_ptr<TransactionManager> CreateTransactionManager(optional_ptr<StorageExtensionInfo> storage_info, AttachedDatabase &db,
@@ -321,7 +330,17 @@ namespace duckdb
 
         loader.RegisterSecretType(secret_type);
 
-        CreateSecretFunction airport_secret_function = {"airport", "config", CreateAirportSecretFunction, {{"auth_token", LogicalType::VARCHAR}}};
+        CreateSecretFunction airport_secret_function = {
+            "airport",
+            "config",
+            CreateAirportSecretFunction,
+            {
+                {"auth_token", LogicalType::VARCHAR},
+                {"username", LogicalType::VARCHAR},
+                {"password", LogicalType::VARCHAR},
+                {"token_file", LogicalType::VARCHAR},
+                {"auth_env", LogicalType::VARCHAR},
+            }};
         //        AirportSetSecretParameters(airport_secret_function);
         loader.RegisterFunction(airport_secret_function);
 
