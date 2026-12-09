@@ -164,9 +164,89 @@ namespace duckdb
       return catalog_name_;
     }
 
+    const string &auth_mode() const noexcept
+    {
+      return auth_mode_;
+    }
+
+    int64_t timeout_ms() const noexcept
+    {
+      return timeout_ms_;
+    }
+
+    int64_t retries() const noexcept
+    {
+      return retries_;
+    }
+
+    const string &on_error() const noexcept
+    {
+      return on_error_;
+    }
+
+    const string &criteria_msgpack() const noexcept
+    {
+      return criteria_msgpack_;
+    }
+
+    const string &criteria_summary() const noexcept
+    {
+      return criteria_summary_;
+    }
+
     void set_catalog_name(const string &catalog_name)
     {
       catalog_name_ = catalog_name;
+    }
+
+    void set_auth_token(const string &auth_token)
+    {
+      auth_token_ = auth_token;
+    }
+
+    void set_secret_name(const string &secret_name)
+    {
+      secret_name_ = secret_name;
+    }
+
+    void set_at_unit(const string &at_unit)
+    {
+      at_unit_ = at_unit;
+    }
+
+    void set_at_value(const string &at_value)
+    {
+      at_value_ = at_value;
+    }
+
+    void set_auth_mode(const string &auth_mode)
+    {
+      auth_mode_ = auth_mode;
+    }
+
+    void set_timeout_ms(int64_t timeout_ms)
+    {
+      timeout_ms_ = timeout_ms;
+    }
+
+    void set_retries(int64_t retries)
+    {
+      retries_ = retries;
+    }
+
+    void set_on_error(const string &on_error)
+    {
+      on_error_ = on_error;
+    }
+
+    void set_criteria_msgpack(const string &criteria_msgpack)
+    {
+      criteria_msgpack_ = criteria_msgpack;
+    }
+
+    void set_criteria_summary(const string &criteria_summary)
+    {
+      criteria_summary_ = criteria_summary;
     }
 
     void add_header(const string &key, const string &value)
@@ -185,6 +265,12 @@ namespace duckdb
 
     string at_unit_;
     string at_value_;
+    string auth_mode_ = "forward";
+    int64_t timeout_ms_ = 0;
+    int64_t retries_ = 2;
+    string on_error_ = "fail";
+    string criteria_msgpack_;
+    string criteria_summary_;
     std::unordered_map<string, std::vector<string>> user_supplied_headers_;
   };
 

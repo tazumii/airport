@@ -54,12 +54,12 @@ namespace duckdb
       return endpoints_.size();
     }
 
-    const std::optional<const flight::FlightEndpoint> GetNextEndpoint()
+    std::optional<std::pair<size_t, flight::FlightEndpoint>> GetNextEndpoint()
     {
       size_t index = current_endpoint_.fetch_add(1, std::memory_order_relaxed);
       if (index < endpoints_.size())
       {
-        return endpoints_[index];
+        return std::make_pair(index, endpoints_[index]);
       }
       return std::nullopt;
     }
@@ -101,6 +101,8 @@ namespace duckdb
 
   unique_ptr<GlobalTableFunctionState> AirportArrowScanInitGlobal(ClientContext &context,
                                                                   TableFunctionInitInput &input);
+
+  flight::FlightDescriptor AirportFlightDescriptorFromValue(const duckdb::Value &flight_descriptor);
 
   unique_ptr<FunctionData> AirportTakeFlightBindWithFlightDescriptor(
       const AirportTakeFlightParameters &take_flight_params,

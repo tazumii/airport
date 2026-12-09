@@ -36,8 +36,11 @@
 #include "storage/airport_table_entry.hpp"
 #include <openssl/bio.h>
 #include <openssl/evp.h>
+#include "airport_secrets.hpp"
 #include "airport_rpc.hpp"
 #include "airport_logging.hpp"
+#include <chrono>
+#include <thread>
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -51,7 +54,7 @@ namespace duckdb
 {
   // Create a FlightDescriptor from a DuckDB value which can be one of a few different
   // types.
-  static flight::FlightDescriptor flight_descriptor_from_value(duckdb::Value &flight_descriptor)
+  flight::FlightDescriptor AirportFlightDescriptorFromValue(const duckdb::Value &flight_descriptor)
   {
     switch (flight_descriptor.type().id())
     {
@@ -251,7 +254,7 @@ namespace duckdb
   {
     auto server_location = input.inputs[0].ToString();
     AirportTakeFlightParameters params(server_location, context, input);
-    auto descriptor = flight_descriptor_from_value(input.inputs[1]);
+    auto descriptor = AirportFlightDescriptorFromValue(input.inputs[1]);
 
     return AirportTakeFlightBindWithFlightDescriptor(
         params,
@@ -308,36 +311,26 @@ namespace duckdb
   }
 
   static bool
-  AirportLocalStateProcessEndpoint(ClientContext &context,
-                                   const TableFunctionInitInput &input,
-                                   const AirportTakeFlightBindData &bind_data,
-                                   AirportArrowScanGlobalState &global_state,
-                                   AirportArrowScanLocalState &local_state,
-                                   const flight::FlightEndpoint endpoint);
+  AirportLocalStateOpenEndpoint(ClientContext &context,
+                                const TableFunctionInitInput &input,
+                                const AirportTakeFlightBindData &bind_data,
+                                AirportArrowScanGlobalState &global_state,
+                                AirportArrowScanLocalState &local_state,
+                                size_t endpoint_index,
+                                const flight::FlightEndpoint &endpoint);
 
-  static bool AirportArrowScanParallelStateNext(AirportArrowScanLocalState &state,
-                                                AirportArrowScanGlobalState &global_state,
-                                                const AirportTakeFlightBindData &bind_data,
-                                                ClientContext &context)
+  static bool AirportLocalStateLoadFirstChunk(AirportArrowScanLocalState &state,
+                                              const AirportTakeFlightBindData &bind_data,
+                                              ClientContext &context)
   {
-    if (state.done)
-    {
-      return false;
-    }
-    state.Reset();
-    state.batch_index++; //= ++parallel_state.batch_index;
-
-    bool finished_chunk = false;
     auto &reader = state.reader();
     if (std::holds_alternative<std::shared_ptr<AirportLocalScanData>>(reader))
     {
       auto &scan_data = std::get<std::shared_ptr<AirportLocalScanData>>(reader);
-      if (scan_data->finished_chunk)
-      {
-        finished_chunk = true;
-      }
+      return !scan_data->finished_chunk;
     }
-    else
+
+    try
     {
       auto current_chunk = state.stream()->GetNextChunk();
       while (current_chunk->arrow_array.length == 0 && current_chunk->arrow_array.release)
@@ -345,28 +338,72 @@ namespace duckdb
         current_chunk = state.stream()->GetNextChunk();
       }
       state.chunk = std::move(current_chunk);
-
-      finished_chunk = !state.chunk->arrow_array.release;
+      return state.chunk->arrow_array.release != nullptr;
     }
-
-    //! have we run out of chunks? we are done
-    if (finished_chunk)
+    catch (const AirportFlightException &ex)
     {
-      auto &endpoint_opt = global_state.GetNextEndpoint();
-      if (endpoint_opt)
+      if (bind_data.take_flight_params().on_error() == "skip")
       {
-        if (AirportLocalStateProcessEndpoint(context,
-                                             state.input(),
-                                             bind_data,
-                                             global_state,
-                                             state,
-                                             *endpoint_opt))
-        {
-          return true;
-        }
+        DUCKDB_LOG(context, AirportLogType, "Skip Failed Endpoint Stream", {{"error", ex.what()}});
+        return false;
       }
+      throw;
+    }
+  }
+
+  static bool AirportLocalStateAdvanceToNextEndpoint(AirportArrowScanLocalState &state,
+                                                     AirportArrowScanGlobalState &global_state,
+                                                     const AirportTakeFlightBindData &bind_data,
+                                                     ClientContext &context)
+  {
+    while (!context.IsInterrupted())
+    {
+      auto endpoint_opt = global_state.GetNextEndpoint();
+      if (!endpoint_opt)
+      {
+        state.done = true;
+        return false;
+      }
+
+      if (!AirportLocalStateOpenEndpoint(context,
+                                         state.input(),
+                                         bind_data,
+                                         global_state,
+                                         state,
+                                         endpoint_opt->first,
+                                         endpoint_opt->second))
+      {
+        continue;
+      }
+
+      if (AirportLocalStateLoadFirstChunk(state, bind_data, context))
+      {
+        return true;
+      }
+    }
+    state.done = true;
+    return false;
+  }
+
+  static bool AirportArrowScanParallelStateNext(AirportArrowScanLocalState &state,
+                                                AirportArrowScanGlobalState &global_state,
+                                                const AirportTakeFlightBindData &bind_data,
+                                                ClientContext &context)
+  {
+    if (state.done || context.IsInterrupted())
+    {
       state.done = true;
       return false;
+    }
+    state.Reset();
+    state.batch_index++; //= ++parallel_state.batch_index;
+
+    bool has_chunk = AirportLocalStateLoadFirstChunk(state, bind_data, context);
+
+    //! have we run out of chunks? move to the next endpoint
+    if (!has_chunk)
+    {
+      return AirportLocalStateAdvanceToNextEndpoint(state, global_state, bind_data, context);
     }
     return true;
   }
@@ -503,6 +540,10 @@ namespace duckdb
     }
     result["Server"] = bind_data.server_location();
     result["Descriptor"] = bind_data.descriptor().ToString();
+    if (!bind_data.take_flight_params().criteria_summary().empty())
+    {
+      result["Criteria"] = bind_data.take_flight_params().criteria_summary();
+    }
     return result;
   }
 
@@ -789,23 +830,64 @@ namespace duckdb
 
       airport_add_normal_headers(call_options, take_flight_params, trace_id,
                                  descriptor);
+      if (take_flight_params.timeout_ms() > 0)
+      {
+        call_options.timeout = arrow::flight::TimeoutDuration(static_cast<double>(take_flight_params.timeout_ms()) / 1000.0);
+      }
 
-      AirportGetFlightEndpointsRequest endpoints_request;
-
+      std::string serialized_descriptor;
       AIRPORT_ASSIGN_OR_RAISE_LOCATION(
-          endpoints_request.descriptor,
+          serialized_descriptor,
           descriptor.SerializeToString(),
           server_location,
           "endpoints serialize flight descriptor");
 
-      endpoints_request.parameters.json_filters = json_filters;
-      endpoints_request.parameters.column_ids = column_ids;
-      endpoints_request.parameters.table_function_parameters = table_function_parameters;
-      endpoints_request.parameters.table_function_input_schema = table_function_input_schema;
-      endpoints_request.parameters.at_unit = take_flight_params.at_unit();
-      endpoints_request.parameters.at_value = take_flight_params.at_value();
+      arrow::flight::Action action;
+      if (take_flight_params.criteria_msgpack().empty())
+      {
+        AirportGetFlightEndpointsRequest endpoints_request;
+        endpoints_request.descriptor = serialized_descriptor;
+        endpoints_request.parameters.json_filters = json_filters;
+        endpoints_request.parameters.column_ids = column_ids;
+        endpoints_request.parameters.table_function_parameters = table_function_parameters;
+        endpoints_request.parameters.table_function_input_schema = table_function_input_schema;
+        endpoints_request.parameters.at_unit = take_flight_params.at_unit();
+        endpoints_request.parameters.at_value = take_flight_params.at_value();
 
-      AIRPORT_MSGPACK_ACTION_SINGLE_PARAMETER(action, "endpoints", endpoints_request);
+        std::stringstream packed_buffer;
+        msgpack::pack(packed_buffer, endpoints_request);
+        action = arrow::flight::Action{"endpoints", arrow::Buffer::FromString(packed_buffer.str())};
+      }
+      else
+      {
+        msgpack::sbuffer buffer;
+        msgpack::packer<msgpack::sbuffer> pk(buffer);
+        pk.pack_map(2);
+        pk.pack(std::string("descriptor"));
+        pk.pack(serialized_descriptor);
+        pk.pack(std::string("parameters"));
+        pk.pack_map(7);
+        pk.pack(std::string("json_filters"));
+        pk.pack(json_filters);
+        pk.pack(std::string("column_ids"));
+        pk.pack_array(static_cast<uint32_t>(column_ids.size()));
+        for (const auto col_id : column_ids)
+        {
+          pk.pack(col_id);
+        }
+        pk.pack(std::string("table_function_parameters"));
+        pk.pack(table_function_parameters);
+        pk.pack(std::string("table_function_input_schema"));
+        pk.pack(table_function_input_schema);
+        pk.pack(std::string("at_unit"));
+        pk.pack(take_flight_params.at_unit());
+        pk.pack(std::string("at_value"));
+        pk.pack(take_flight_params.at_value());
+        pk.pack(std::string("criteria"));
+        const auto &criteria_raw = take_flight_params.criteria_msgpack();
+        buffer.write(criteria_raw.data(), criteria_raw.size());
+        action = arrow::flight::Action{"endpoints", arrow::Buffer::FromString(std::string(buffer.data(), buffer.size()))};
+      }
 
       auto serialized_endpoint_info_buffer = AirportCallAction(flight_client, call_options, action, server_location);
 
@@ -918,31 +1000,90 @@ namespace duckdb
     MSGPACK_DEFINE_MAP(format, uri)
   };
 
-  static bool
-  AirportLocalStateProcessEndpoint(ClientContext &context,
-                                   const TableFunctionInitInput &input,
-                                   const AirportTakeFlightBindData &bind_data,
-                                   AirportArrowScanGlobalState &global_state,
-                                   AirportArrowScanLocalState &local_state,
-                                   const flight::FlightEndpoint endpoint)
+  struct EndpointAppMetadataOverrides
   {
-    auto flight_client = AirportAPI::FlightClientForLocation(bind_data.server_location());
+    std::optional<std::string> auth_token;
+    std::vector<std::pair<std::string, std::string>> headers;
+  };
 
-    if (endpoint.locations.empty())
+  static EndpointAppMetadataOverrides ParseEndpointAppMetadata(const std::string &app_metadata)
+  {
+    EndpointAppMetadataOverrides result;
+    if (app_metadata.empty())
     {
-      throw AirportFlightException(bind_data.server_location(), "No locations specified in flight endpoint");
+      return result;
+    }
+    try
+    {
+      auto oh = msgpack::unpack(app_metadata.data(), app_metadata.size());
+      const auto &obj = oh.get();
+      if (obj.type != msgpack::type::MAP)
+      {
+        return result;
+      }
+      for (uint32_t i = 0; i < obj.via.map.size; i++)
+      {
+        const auto &kv = obj.via.map.ptr[i];
+        if (kv.key.type != msgpack::type::STR)
+        {
+          continue;
+        }
+        std::string key(kv.key.via.str.ptr, kv.key.via.str.size);
+        if (key == "auth_token" && kv.val.type == msgpack::type::STR)
+        {
+          result.auth_token = std::string(kv.val.via.str.ptr, kv.val.via.str.size);
+        }
+        else if (key == "headers" && kv.val.type == msgpack::type::MAP)
+        {
+          for (uint32_t j = 0; j < kv.val.via.map.size; j++)
+          {
+            const auto &hkv = kv.val.via.map.ptr[j];
+            if (hkv.key.type == msgpack::type::STR && hkv.val.type == msgpack::type::STR)
+            {
+              result.headers.emplace_back(
+                  std::string(hkv.key.via.str.ptr, hkv.key.via.str.size),
+                  std::string(hkv.val.via.str.ptr, hkv.val.via.str.size));
+            }
+          }
+        }
+      }
+    }
+    catch (...)
+    {
+      // app_metadata is opaque and may contain non-msgpack bytes; ignore safely.
+    }
+    return result;
+  }
+
+  static bool
+  AirportLocalStateOpenEndpoint(ClientContext &context,
+                                const TableFunctionInitInput &input,
+                                const AirportTakeFlightBindData &bind_data,
+                                AirportArrowScanGlobalState &global_state,
+                                AirportArrowScanLocalState &local_state,
+                                size_t endpoint_index,
+                                const flight::FlightEndpoint &endpoint)
+  {
+    std::vector<flight::Location> candidate_locations = endpoint.locations;
+    if (candidate_locations.empty())
+    {
+      // Per the Arrow Flight specification, an empty locations list means the data
+      // can be fetched from the same server that returned the endpoint.
+      candidate_locations.push_back(flight::Location::ReuseConnection());
     }
 
-    auto &location = endpoint.locations.front();
-
-    auto server_location = location.ToString();
+    auto &first_location = candidate_locations.front();
+    auto server_location = first_location == flight::Location::ReuseConnection()
+                               ? bind_data.server_location()
+                               : first_location.ToString();
 
     local_state.chunk_offset = 0;
     local_state.chunk = make_uniq<ArrowArrayWrapper>();
     local_state.Reset();
 
-    if (location.scheme() == "data")
+    if (first_location.scheme() == "data")
     {
+      auto &location = first_location;
       arrow::util::Uri uri;
 
       // Now show to we get the rest of the url.
@@ -1090,61 +1231,141 @@ namespace duckdb
 
     else
     {
-      if (location != flight::Location::ReuseConnection())
-      {
-        AIRPORT_ASSIGN_OR_RAISE_LOCATION(flight_client,
-                                         flight::FlightClient::Connect(location),
-                                         location.ToString(),
-                                         "");
-        server_location = bind_data.server_location();
-      }
-
       const auto &descriptor = bind_data.descriptor();
+      const auto &params = bind_data.take_flight_params();
+      const auto metadata_overrides = ParseEndpointAppMetadata(endpoint.app_metadata);
+      const int64_t max_retries = std::max<int64_t>(0, params.retries());
+      const size_t num_locations = candidate_locations.size();
+      const size_t start_offset = endpoint_index % num_locations;
 
-      arrow::flight::FlightCallOptions call_options;
-      airport_add_normal_headers(call_options,
-                                 bind_data.take_flight_params(),
-                                 bind_data.trace_id(),
-                                 descriptor);
+      std::unique_ptr<arrow::flight::FlightStreamReader> stream;
+      arrow::Status last_status = arrow::Status::UnknownError("No locations attempted");
+      std::string last_location = server_location;
 
-      if (bind_data.skip_producing_result_for_update_or_delete)
+      for (size_t loc_step = 0; loc_step < num_locations && !stream && !context.IsInterrupted(); loc_step++)
       {
-        // This is a special case where the result of the scan should be skipped.
-        // This is useful when the scan is being used to update or delete rows.
-        // For a table that doesn't actually produce row ids, so filtering cannot be applied.
-        call_options.headers.emplace_back("airport-skip-producing-results", "1");
+        const auto &candidate_loc = candidate_locations[(start_offset + loc_step) % num_locations];
+        const bool reuse_coordinator = (candidate_loc == flight::Location::ReuseConnection());
+        const std::string target_location = reuse_coordinator ? bind_data.server_location() : candidate_loc.ToString();
+        last_location = target_location;
+
+        std::string endpoint_auth_token;
+        if (metadata_overrides.auth_token.has_value())
+        {
+          endpoint_auth_token = metadata_overrides.auth_token.value();
+        }
+        else if (params.auth_mode() == "none")
+        {
+          endpoint_auth_token = "";
+        }
+        else if (params.auth_mode() == "forward" || target_location == bind_data.server_location())
+        {
+          endpoint_auth_token = params.auth_token();
+        }
+        else
+        {
+          endpoint_auth_token = AirportAuthTokenForLocation(context, target_location, "", "");
+        }
+
+        for (int64_t attempt = 0; attempt <= max_retries && !context.IsInterrupted(); attempt++)
+        {
+          std::shared_ptr<flight::FlightClient> endpoint_client;
+          try
+          {
+            endpoint_client = AirportAPI::FlightClientForLocation(target_location);
+          }
+          catch (const AirportFlightException &ex)
+          {
+            last_status = arrow::Status::IOError(ex.what());
+            AirportAPI::InvalidateFlightClientForLocation(target_location);
+            if (attempt < max_retries)
+            {
+              auto delay_ms = std::min<int64_t>(2000, 50LL << std::min<int64_t>(attempt, 6));
+              std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+              continue;
+            }
+            break;
+          }
+
+          arrow::flight::FlightCallOptions call_options;
+          airport_add_endpoint_headers(call_options,
+                                       params,
+                                       target_location,
+                                       endpoint_auth_token,
+                                       bind_data.trace_id(),
+                                       descriptor);
+
+          for (const auto &hdr : metadata_overrides.headers)
+          {
+            call_options.headers.emplace_back(hdr.first, hdr.second);
+          }
+
+          if (bind_data.skip_producing_result_for_update_or_delete)
+          {
+            // This is a special case where the result of the scan should be skipped.
+            // This is useful when the scan is being used to update or delete rows.
+            // For a table that doesn't actually produce row ids, so filtering cannot be applied.
+            call_options.headers.emplace_back("airport-skip-producing-results", "1");
+          }
+
+          if (params.timeout_ms() > 0)
+          {
+            call_options.timeout = arrow::flight::TimeoutDuration(static_cast<double>(params.timeout_ms()) / 1000.0);
+          }
+
+          auto stream_result = endpoint_client->DoGet(call_options, endpoint.ticket);
+          if (stream_result.ok())
+          {
+            stream = std::move(stream_result).ValueUnsafe();
+            server_location = target_location;
+            break;
+          }
+
+          last_status = stream_result.status();
+          if (last_status.IsIOError())
+          {
+            AirportAPI::InvalidateFlightClientForLocation(target_location);
+            if (attempt < max_retries)
+            {
+              auto delay_ms = std::min<int64_t>(2000, 50LL << std::min<int64_t>(attempt, 6));
+              std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+              continue;
+            }
+          }
+          break;
+        }
       }
 
-      AIRPORT_ASSIGN_OR_RAISE_CONTAINER(
-          auto stream,
-          flight_client->DoGet(
-              call_options,
-              endpoint.ticket),
-          &bind_data,
-          "");
+      if (!stream)
+      {
+        if (context.IsInterrupted())
+        {
+          return false;
+        }
+        if (params.on_error() == "skip")
+        {
+          DUCKDB_LOG(context, AirportLogType, "Skip Failed Endpoint",
+                     {{"location", last_location}, {"error", last_status.ToString()}});
+          return false;
+        }
+        throw AirportFlightException(last_location, descriptor, last_status, "DoGet");
+      }
 
-      // FIXME: make sure that the schema returned from the server is the same as
-      // what we were expecting.
-
-      // So the bind data won't have a stream set on it,
-      // but the local state will, the prokblem is the CreateStream
-      // callback doesn't have a reference to the local state.
-
-      // Can we reuse the chunk?
       local_state.set_reader(std::move(stream));
     }
 
     if (!std::holds_alternative<std::shared_ptr<AirportLocalScanData>>(local_state.reader()))
     {
+      AirportLocationDescriptor endpoint_location_descriptor(server_location, bind_data.descriptor());
       local_state.set_stream(
           AirportProduceArrowScan(bind_data,
                                   input.column_ids,
                                   input.filters.get(),
-                                  bind_data.get_progress_counter(0),
+                                  bind_data.get_progress_counter(endpoint_index),
                                   // No need for the last metadata message.
                                   nullptr,
                                   bind_data.schema(),
-                                  bind_data,
+                                  endpoint_location_descriptor,
                                   local_state));
     }
     else
@@ -1158,16 +1379,9 @@ namespace duckdb
 
     // Projection pushdown is always enabled.
     D_ASSERT(bind_data.projection_pushdown_enabled);
-    if (!input.projection_ids.empty())
+    if (!input.projection_ids.empty() && local_state.all_columns.ColumnCount() == 0)
     {
       local_state.all_columns.Initialize(context, global_state.scanned_types());
-    }
-    if (!AirportArrowScanParallelStateNext(local_state,
-                                           global_state,
-                                           bind_data,
-                                           context))
-    {
-      return false;
     }
     return true;
   }
@@ -1179,26 +1393,16 @@ namespace duckdb
     auto &bind_data = input.bind_data->Cast<AirportTakeFlightBindData>();
     auto &global_state = global_state_p->Cast<AirportArrowScanGlobalState>();
 
-    auto &endpoint_opt = global_state.GetNextEndpoint();
-
-    // If there are no endpoints, don't create a local state.
-    if (!endpoint_opt)
-    {
-      return nullptr;
-    }
-
     auto current_chunk = make_uniq<ArrowArrayWrapper>();
     auto result = make_uniq<AirportArrowScanLocalState>(
         std::move(current_chunk),
         context,
         input);
 
-    AirportLocalStateProcessEndpoint(context,
-                                     input,
-                                     bind_data,
-                                     global_state,
-                                     *result,
-                                     *endpoint_opt);
+    if (!AirportLocalStateAdvanceToNextEndpoint(*result, global_state, bind_data, context))
+    {
+      return nullptr;
+    }
     return result;
   }
 

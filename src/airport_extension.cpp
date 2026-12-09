@@ -1,4 +1,5 @@
 #include "airport_extension.hpp"
+#include "airport_query.hpp"
 #include "airport_table_in_out.hpp"
 #include "duckdb/planner/planner_extension.hpp"
 #include "duckdb.hpp"
@@ -25,7 +26,7 @@
 #include "duckdb/main/extension_helper.hpp"
 #include "airport_logging.hpp"
 
-#define AIRPORT_EXTENSION_VERSION "2026120801"
+#define AIRPORT_EXTENSION_VERSION "2026120901"
 
 namespace duckdb
 {
@@ -305,6 +306,7 @@ namespace duckdb
 
         AirportAddListFlightsFunction(loader);
         AirportAddTakeFlightFunction(loader);
+        AirportAddQueryFunction(loader);
         AirportAddSimpleFunctions(loader);
         AirportAddActionFlightFunction(loader);
 
@@ -326,6 +328,11 @@ namespace duckdb
         loader.RegisterFunction(airport_secret_function);
 
         auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+        config.AddExtensionOption(
+            "airport_coordinator",
+            "Default Arrow Flight coordinator server URI used by airport_query (e.g. 'grpc://localhost:8815').",
+            LogicalType::VARCHAR,
+            Value(""));
         StorageExtension::Register(config, "airport", make_shared_ptr<AirportCatalogStorageExtension>());
 
         OptimizerExtension airport_optimizer;

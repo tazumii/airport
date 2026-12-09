@@ -22,6 +22,13 @@ namespace duckdb
                                   const std::string &trace_id,
                                   const std::optional<arrow::flight::FlightDescriptor> &descriptor = std::nullopt);
 
+  void airport_add_endpoint_headers(arrow::flight::FlightCallOptions &options,
+                                    const AirportTakeFlightParameters &params,
+                                    const std::string &target_location,
+                                    const std::string &auth_token,
+                                    const std::string &trace_id,
+                                    const std::optional<arrow::flight::FlightDescriptor> &descriptor = std::nullopt);
+
   // Generate a random id that is used for request tracking.
   std::string airport_trace_id();
 

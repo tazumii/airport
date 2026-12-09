@@ -429,6 +429,7 @@ namespace duckdb
                                                            const string &baseDir);
 
     static std::shared_ptr<arrow::flight::FlightClient> FlightClientForLocation(const std::string &location);
+    static void InvalidateFlightClientForLocation(const std::string &location);
 
     // The the rowid column type, LogicalType::SQLNULL if none is present.
     static LogicalType GetRowIdType(ClientContext &context,

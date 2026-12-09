@@ -145,6 +145,13 @@ namespace duckdb
     return cache.clients_by_location[location];
   }
 
+  void AirportAPI::InvalidateFlightClientForLocation(const std::string &location)
+  {
+    auto &cache = GetAirportFlightClientCache();
+    std::lock_guard<std::mutex> lock(cache.lock);
+    cache.clients_by_location.erase(location);
+  }
+
   namespace
   {
     std::string SHA256ForString(const std::string_view &input)

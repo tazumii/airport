@@ -90,9 +90,19 @@ namespace duckdb
                                   const string &trace_id,
                                   const std::optional<arrow::flight::FlightDescriptor> &descriptor)
   {
-    airport_add_standard_headers(options, params.server_location());
+    airport_add_endpoint_headers(options, params, params.server_location(), params.auth_token(), trace_id, descriptor);
+  }
+
+  void airport_add_endpoint_headers(arrow::flight::FlightCallOptions &options,
+                                    const AirportTakeFlightParameters &params,
+                                    const std::string &target_location,
+                                    const std::string &auth_token,
+                                    const string &trace_id,
+                                    const std::optional<arrow::flight::FlightDescriptor> &descriptor)
+  {
+    airport_add_standard_headers(options, target_location);
     airport_add_catalog_header(options, params.catalog_name());
-    airport_add_authorization_header(options, params.auth_token());
+    airport_add_authorization_header(options, auth_token);
     airport_add_trace_id_header(options, trace_id);
 
     for (const auto &header_pair : params.user_supplied_headers())
